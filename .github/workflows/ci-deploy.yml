@@ -1,0 +1,89 @@
+name: CRM CI and deploy
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: CRM lint and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+
+  deploy:
+    name: Deploy CRM over SSH
+    needs: quality
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CRM_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production
+    concurrency:
+      group: crm-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Transfer and activate the tested release
+        id: ship
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SSH_HOST: ${{ secrets.CRM_SSH_HOST }}
+          SSH_USER: ${{ secrets.CRM_SSH_USER }}
+          SSH_KEY: ${{ secrets.CRM_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.CRM_SSH_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$latest" != "$GITHUB_SHA" ]]; then
+            echo 'Skipping a superseded main commit.'
+            exit 0
+          fi
+
+          : "${SSH_HOST:?}" "${SSH_USER:?}" "${SSH_KEY:?}" "${SSH_KNOWN_HOSTS:?}"
+          umask 077
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/crm-ssh.XXXXXX")
+          trap 'rm -f -- "$ssh_dir/key" "$ssh_dir/known_hosts"; rmdir -- "$ssh_dir"' EXIT
+          printf '%s\n' "$SSH_KEY" > "$ssh_dir/key"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          ssh_options=(
+            -T -i "$ssh_dir/key" -o BatchMode=yes -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$ssh_dir/known_hosts"
+            -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=10
+            -o ServerAliveInterval=15 -o ServerAliveCountMax=3
+          )
+          git archive --format=tar.gz "$GITHUB_SHA" |
+            ssh "${ssh_options[@]}" -- "$SSH_USER@$SSH_HOST" \
+              "/opt/correm/crm/ops/deploy.sh $GITHUB_SHA $GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT"
+
+      - name: Notify on-call of deployment failure
+        if: failure() && steps.ship.outcome == 'failure'
+        env:
+          SLACK_WEBHOOK: ${{ secrets.CRM_DEPLOY_ALERT_WEBHOOK }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${SLACK_WEBHOOK:?}"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          jq -n --arg text "CRM deployment of $GITHUB_SHA failed. See rollback status in $run_url" \
+            '{text: $text}' |
+            curl --fail --silent --show-error --max-time 10 --retry 2 \
+              -H 'Content-Type: application/json' --data-binary @- "$SLACK_WEBHOOK" >/dev/null
